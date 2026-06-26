@@ -21,9 +21,11 @@ import type {
 	LineData,
 	Time,
 	UTCTimestamp,
+	WhitespaceData,
 } from 'lightweight-charts';
 
 type AreaDataPoint = AreaData<Time>;
+type FutureSeriesDataPoint = LineData<Time> | WhitespaceData<Time>;
 
 type ChartColors = {
 	backgroundColor?: string;
@@ -36,6 +38,7 @@ type ChartColors = {
 type ChartComponentProps = {
 	data: AreaDataPoint[];
 	colors?: ChartColors;
+	pointIntervalSeconds?: LivePointInterval;
 	showAreaFill?: boolean;
 	showAttributionLogo?: boolean;
 };
@@ -50,18 +53,30 @@ type ExampleChartProps = {
 
 type PriceIndicatorKind = 'MA' | 'BOLL' | 'EMA' | 'BBI';
 type VolumeIndicatorKind = 'VOL' | 'MACD' | 'KDJ';
+type LivePointInterval = 1 | 5 | 10 | 60 | 86400 | 604800 | 2592000;
 
 const MIN_UPDATES_PER_SECOND = 5;
 const MAX_UPDATES_PER_SECOND = 8;
 const VISIBLE_BARS = 300;
 const MIN_VISIBLE_BARS = 60;
 const MAX_VISIBLE_BARS = 720;
-const RIGHT_OFFSET_BARS = 8;
+const RIGHT_OFFSET_BARS = 36;
+const FUTURE_TIME_SECONDS = 60;
 const MANUAL_CONTROL_HOLD_MS = 2000;
 const MAX_DATA_POINTS = 2000;
+const livePointIntervalOptions: Array<{ label: string; seconds: LivePointInterval }> = [
+	{ label: '1s', seconds: 1 },
+	{ label: '5s', seconds: 5 },
+	{ label: '10s', seconds: 10 },
+	{ label: '1m', seconds: 60 },
+	{ label: '1d', seconds: 86400 },
+	{ label: '1w', seconds: 604800 },
+	{ label: '1M', seconds: 2592000 },
+];
 
 export function ChartComponent({
 	data,
+	pointIntervalSeconds = 1,
 	showAreaFill = true,
 	showAttributionLogo = true,
 	colors: {
@@ -76,6 +91,7 @@ export function ChartComponent({
 	const chartMountRef = useRef<HTMLDivElement>(null);
 	const chartRef = useRef<IChartApi | null>(null);
 	const seriesRef = useRef<ISeriesApi<'Area', Time> | null>(null);
+	const futureSeriesRef = useRef<ISeriesApi<'Line', Time> | null>(null);
 	const previousDataLengthRef = useRef(0);
 	const latestPointRef = useRef({
 		logicalIndex: Math.max(0, data.length - 1),
@@ -114,6 +130,7 @@ export function ChartComponent({
 				timeVisible: true,
 				secondsVisible: true,
 				rightOffset: RIGHT_OFFSET_BARS,
+				tickMarkFormatter: (time) => formatTimeTick(time, pointIntervalSeconds),
 			},
 		});
 
@@ -128,6 +145,7 @@ export function ChartComponent({
 		newSeries.setData(data);
 		chartRef.current = chart;
 		seriesRef.current = newSeries;
+		futureSeriesRef.current = createFutureTimeSeries(chart, data, pointIntervalSeconds);
 		previousDataLengthRef.current = data.length;
 		previousLatestTimeRef.current = getPointTime(data[data.length - 1]);
 		latestPointRef.current = {
@@ -145,6 +163,7 @@ export function ChartComponent({
 			visibleBarsRef,
 			rightOffsetBarsRef,
 			manualControlUntilRef,
+			pointIntervalSeconds,
 			newSeries,
 			chartContainerRef.current,
 			scrollFrameRef
@@ -198,6 +217,7 @@ export function ChartComponent({
 			chart.remove();
 			chartRef.current = null;
 			seriesRef.current = null;
+			futureSeriesRef.current = null;
 			previousDataLengthRef.current = 0;
 			latestPointRef.current = {
 				logicalIndex: 0,
@@ -209,7 +229,7 @@ export function ChartComponent({
 			scrollFrameRef.current = null;
 			rangeSyncFrameRef.current = null;
 		};
-	}, [backgroundColor, lineColor, textColor, areaTopColor, areaBottomColor]);
+	}, [backgroundColor, lineColor, textColor, areaTopColor, areaBottomColor, pointIntervalSeconds]);
 
 	useLayoutEffect(() => {
 		chartRef.current?.applyOptions({
@@ -258,12 +278,16 @@ export function ChartComponent({
 		}
 		latestValueRef.current = data[data.length - 1].value;
 
-		if (data.length === previousDataLength + 1) {
-			series.update(data[data.length - 1]);
-		} else if (data.length === previousDataLength && !hasNewTimePoint) {
+		if (data.length === previousDataLength && latestTime === previousLatestTime) {
 			series.update(data[data.length - 1]);
 		} else {
 			series.setData(data);
+			futureSeriesRef.current = replaceFutureTimeSeries(
+				chart,
+				futureSeriesRef.current,
+				data,
+				pointIntervalSeconds
+			);
 			latestPointRef.current = {
 				logicalIndex: Math.max(0, data.length - 1),
 				time: latestTime,
@@ -282,6 +306,7 @@ export function ChartComponent({
 				visibleBarsRef,
 				rightOffsetBarsRef,
 				manualControlUntilRef,
+				pointIntervalSeconds,
 				series,
 				chartContainer,
 				scrollFrameRef
@@ -290,7 +315,7 @@ export function ChartComponent({
 
 		previousDataLengthRef.current = data.length;
 		previousLatestTimeRef.current = latestTime;
-	}, [data]);
+	}, [data, pointIntervalSeconds]);
 
 	return (
 		<div class="chart-container" ref={chartContainerRef}>
@@ -453,10 +478,22 @@ type ManualControlUntilRef = {
 };
 
 export function App(props: Partial<ChartComponentProps>) {
-	const liveInitialData = useMemo(() => createLiveInitialData(), []);
+	const [pointIntervalSeconds, setPointIntervalSeconds] = useState<LivePointInterval>(props.pointIntervalSeconds ?? 1);
+	const liveInitialData = useMemo(
+		() => createLiveInitialData(pointIntervalSeconds),
+		[pointIntervalSeconds]
+	);
 	const [data, setData] = useState<AreaDataPoint[]>(props.data ?? liveInitialData);
 	const [showAreaFill, setShowAreaFill] = useState(true);
 	const [showAttributionLogo, setShowAttributionLogo] = useState(true);
+
+	useEffect(() => {
+		if (props.data) {
+			return;
+		}
+
+		setData(createLiveInitialData(pointIntervalSeconds));
+	}, [pointIntervalSeconds, props.data]);
 
 	useEffect(() => {
 		if (props.data) {
@@ -469,12 +506,15 @@ export function App(props: Partial<ChartComponentProps>) {
 		const setTrackedTimeout = (callback: () => void, delay: number) => {
 			const timeoutId = window.setTimeout(() => {
 				timeoutIds = timeoutIds.filter((id) => id !== timeoutId);
+				if (stopped) {
+					return;
+				}
 				callback();
 			}, delay);
 			timeoutIds.push(timeoutId);
 		};
 
-		const updateCurrentPoint = (pointTime = Math.floor(Date.now() / 1000) as UTCTimestamp) => {
+		const updateCurrentPoint = (pointTime = getIntervalPointTime(Date.now(), pointIntervalSeconds)) => {
 			setData((currentData) => {
 				const lastPoint = currentData[currentData.length - 1];
 				const lastTime =
@@ -500,7 +540,7 @@ export function App(props: Partial<ChartComponentProps>) {
 			}
 
 			const now = Date.now();
-			const pointTime = Math.floor(secondStart / 1000) as UTCTimestamp;
+			const pointTime = getIntervalPointTime(secondStart, pointIntervalSeconds);
 			const updatesCount = getRandomInt(MIN_UPDATES_PER_SECOND, MAX_UPDATES_PER_SECOND);
 			const updateOffsets = createRandomUpdateOffsets(updatesCount - 1);
 			const offsets = [0, ...updateOffsets];
@@ -523,7 +563,7 @@ export function App(props: Partial<ChartComponentProps>) {
 			stopped = true;
 			timeoutIds.forEach((timeoutId) => window.clearTimeout(timeoutId));
 		};
-	}, [props.data]);
+	}, [pointIntervalSeconds, props.data]);
 
 	return (
 		<main class="app-shell">
@@ -546,12 +586,25 @@ export function App(props: Partial<ChartComponentProps>) {
 						/>
 						<span>阴影</span>
 					</label>
+					<div class="timeframe-tabs" aria-label="Realtime point interval">
+						{livePointIntervalOptions.map((option) => (
+							<button
+								key={option.seconds}
+								type="button"
+								class={option.seconds === pointIntervalSeconds ? 'timeframe-tab timeframe-tab-active' : 'timeframe-tab'}
+								onClick={() => setPointIntervalSeconds(option.seconds)}
+							>
+								{option.label}
+							</button>
+						))}
+					</div>
 				</div>
 			</header>
 			<section class="chart-panel">
 				<ChartComponent
 					{...props}
 					data={data.length > 0 ? data : initialData}
+					pointIntervalSeconds={pointIntervalSeconds}
 					showAreaFill={showAreaFill}
 					showAttributionLogo={showAttributionLogo}
 				/>
@@ -746,18 +799,76 @@ const volumeIndicatorLegends: Record<VolumeIndicatorKind, Array<{ label: string;
 	],
 };
 
-function createLiveInitialData(): AreaDataPoint[] {
-	const now = Math.floor(Date.now() / 1000);
+function createLiveInitialData(pointIntervalSeconds: LivePointInterval): AreaDataPoint[] {
+	const now = getIntervalPointTime(Date.now(), pointIntervalSeconds);
 	let value = 28;
 
 	return Array.from({ length: VISIBLE_BARS }, (_, index) => {
 		value = createNextValue(value);
 
 		return {
-			time: (now - VISIBLE_BARS + 1 + index) as UTCTimestamp,
+			time: (now - (VISIBLE_BARS - 1 - index) * pointIntervalSeconds) as UTCTimestamp,
 			value,
 		};
 	});
+}
+
+function getIntervalPointTime(timestampMs: number, pointIntervalSeconds: LivePointInterval) {
+	const timestampSeconds = Math.floor(timestampMs / 1000);
+
+	return (Math.floor(timestampSeconds / pointIntervalSeconds) * pointIntervalSeconds) as UTCTimestamp;
+}
+
+function createFutureTimeData(data: AreaDataPoint[], pointIntervalSeconds: LivePointInterval): FutureSeriesDataPoint[] {
+	const lastPoint = data[data.length - 1];
+
+	if (!lastPoint || typeof lastPoint.time !== 'number') {
+		return [];
+	}
+
+	const futurePointsCount = Math.max(RIGHT_OFFSET_BARS, Math.ceil(FUTURE_TIME_SECONDS / pointIntervalSeconds));
+	const futurePoints = Array.from({ length: futurePointsCount }, (_, index) => ({
+		time: (lastPoint.time as number + (index + 1) * pointIntervalSeconds) as UTCTimestamp,
+	}));
+
+	return [
+		{ time: lastPoint.time, value: lastPoint.value },
+		...futurePoints,
+	];
+}
+
+function createFutureTimeSeries(
+	chart: IChartApi,
+	data: AreaDataPoint[],
+	pointIntervalSeconds: LivePointInterval
+) {
+	const futureSeries = chart.addSeries(LineSeries, {
+		color: 'rgba(0, 0, 0, 0)',
+		lineVisible: false,
+		priceScaleId: 'future-time-scale',
+		priceLineVisible: false,
+		lastValueVisible: false,
+		crosshairMarkerVisible: false,
+	});
+	chart.priceScale('future-time-scale').applyOptions({
+		visible: false,
+	});
+	futureSeries.setData(createFutureTimeData(data, pointIntervalSeconds));
+
+	return futureSeries;
+}
+
+function replaceFutureTimeSeries(
+	chart: IChartApi,
+	currentSeries: ISeriesApi<'Line', Time> | null,
+	data: AreaDataPoint[],
+	pointIntervalSeconds: LivePointInterval
+) {
+	if (currentSeries) {
+		chart.removeSeries(currentSeries);
+	}
+
+	return createFutureTimeSeries(chart, data, pointIntervalSeconds);
 }
 
 function getTargetLogicalRange(latestLogicalIndex: number, visibleBars = VISIBLE_BARS, rightOffsetBars = RIGHT_OFFSET_BARS) {
@@ -1163,6 +1274,7 @@ function startContinuousScroll(
 	visibleBarsRef: VisibleBarsRef,
 	rightOffsetBarsRef: RightOffsetBarsRef,
 	manualControlUntilRef: ManualControlUntilRef,
+	pointIntervalSeconds: LivePointInterval,
 	series: ISeriesApi<'Area', Time>,
 	container: HTMLDivElement,
 	frameRef: AnimationFrameRef
@@ -1176,7 +1288,7 @@ function startContinuousScroll(
 	const tick = () => {
 		const { logicalIndex, time } = latestPointRef.current;
 		const baseRange = getTargetLogicalRange(logicalIndex, visibleBarsRef.current, rightOffsetBarsRef.current);
-		const secondProgress = Math.max(0, Date.now() / 1000 - time);
+		const secondProgress = Math.max(0, (Date.now() / 1000 - time) / pointIntervalSeconds);
 		const from = baseRange.from + secondProgress;
 		const to = baseRange.to + secondProgress;
 		const priceY = series.priceToCoordinate(latestValueRef.current);
@@ -1243,6 +1355,31 @@ function updateCurrentTimeAnchor(container: HTMLDivElement, chart: IChartApi, ti
 	if (currentX !== null) {
 		container.style.setProperty('--current-time-x', `${currentX}px`);
 	}
+}
+
+function formatTimeTick(time: Time, pointIntervalSeconds: LivePointInterval) {
+	if (typeof time !== 'number') {
+		return String(time);
+	}
+
+	const date = new Date(time * 1000);
+	const year = date.getUTCFullYear();
+	const month = `${date.getUTCMonth() + 1}`.padStart(2, '0');
+	const day = `${date.getUTCDate()}`.padStart(2, '0');
+
+	if (pointIntervalSeconds >= 2592000) {
+		return `${year}-${month}`;
+	}
+
+	if (pointIntervalSeconds >= 86400) {
+		return `${month}-${day}`;
+	}
+
+	const hours = `${date.getUTCHours()}`.padStart(2, '0');
+	const minutes = `${date.getUTCMinutes()}`.padStart(2, '0');
+	const seconds = `${date.getUTCSeconds()}`.padStart(2, '0');
+
+	return `${hours}:${minutes}:${seconds}`;
 }
 
 function createRandomUpdateOffsets(count: number) {
